@@ -71,7 +71,8 @@ export function createProvider(rpcUrl?: string): JsonRpcProvider {
   if (!url) throw new Error('No RPC endpoint: pass --rpc <URL> or set RPC_URL');
   const request = new FetchRequest(url);
   request.timeout = REQUEST_TIMEOUT;
-  return new JsonRpcProvider(request, undefined, { batchMaxCount: 1, staticNetwork: true });
+  // Without the cache of ethers, a nonce or balance read right after a transaction is the current one.
+  return new JsonRpcProvider(request, undefined, { batchMaxCount: 1, staticNetwork: true, cacheTimeout: -1 });
 }
 
 /** Address of an option or environment variable, with a readable error when it is missing or malformed. */
@@ -204,7 +205,15 @@ export function runScript(main: () => Promise<void>) {
   main()
     .then(() => process.exit(0))
     .catch((error) => {
-      console.error('Error:', error instanceof Error ? error.message : error);
+      console.error('Error:', describeError(error));
       process.exit(1);
     });
+}
+
+/** The full message of an ethers error repeats the whole request, for example all addresses of a batch. */
+function describeError(error: any): string {
+  if (!error?.shortMessage) return error?.message ?? String(error);
+  const revert = isError(error, 'CALL_EXCEPTION') && error.data ? ` (revert data ${error.data})` : '';
+  const answer = error.info?.error?.message ? `: ${error.info.error.message}` : '';
+  return `${error.shortMessage}${answer}${revert}`;
 }

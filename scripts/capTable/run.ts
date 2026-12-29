@@ -43,21 +43,20 @@ async function currentHolders(provider: Provider, equity: string, addresses: str
 }
 
 /**
- * Signs a transaction with the next confirmed nonce, submits it once and waits until it is included. A second run after
- * an error uses the same nonce, so that at most one of the two transactions can be executed.
+ * Signs a transaction, submits it once and waits until it is included. A second run after an error starts with the same
+ * nonce if the transaction is not included by then, so that at most one of the two can be executed.
  */
 async function sendAndWait(
   wallet: Wallet,
   provider: Provider,
   submitProvider: JsonRpcProvider,
-  request: { chainId: number; to: string; data: string; gasLimit: bigint },
+  request: { chainId: number; nonce: number; to: string; data: string; gasLimit: bigint },
 ): Promise<TransactionReceipt> {
-  const nonce = await withRetry(() => provider.getTransactionCount(wallet.address, 'latest'));
   const { maxFeePerGas, maxPriorityFeePerGas } = await withRetry(() => provider.getFeeData());
   if (maxFeePerGas === null || maxPriorityFeePerGas === null) throw new Error('The endpoint reports no EIP-1559 fees');
-  const signed = await wallet.signTransaction({ ...request, type: 2, nonce, maxFeePerGas, maxPriorityFeePerGas });
+  const signed = await wallet.signTransaction({ ...request, type: 2, maxFeePerGas, maxPriorityFeePerGas });
   const hash = Transaction.from(signed).hash!;
-  console.log(`Submitting ${hash} with nonce ${nonce}`);
+  console.log(`Submitting ${hash} with nonce ${request.nonce}`);
   try {
     await submitProvider.send('eth_sendRawTransaction', [signed]);
   } catch (error) {
@@ -119,6 +118,9 @@ async function main() {
     throw new Error(`The key is not the one of the operator ${status.operator}`);
   }
 
+  // Counted here: another node behind the endpoint may not know the transaction just included yet.
+  const firstNonce = await withRetry(() => provider.getTransactionCount(status.operator, 'latest'));
+
   for (const [i, batch] of batches.entries()) {
     const label = `Batch ${i + 1}/${batches.length} (${batch.length} entries)`;
     const data = HELPER_ABI.encodeFunctionData('restructure', [[status.keptHolder], batch]);
@@ -133,7 +135,8 @@ async function main() {
 
     const margin = (gas * 12n) / 10n;
     const gasLimit = margin > TRANSACTION_GAS_CAP ? TRANSACTION_GAS_CAP : margin;
-    const receipt = await sendAndWait(wallet, provider, submitProvider, { chainId, to: helper, data, gasLimit });
+    const request = { chainId, nonce: firstNonce + i, to: helper, data, gasLimit };
+    const receipt = await sendAndWait(wallet, provider, submitProvider, request);
     if (receipt.status !== 1) throw new Error(`${label} reverted: ${receipt.hash}`);
     console.log(`${label}: ${receipt.hash}`);
     const event = receipt.logs
