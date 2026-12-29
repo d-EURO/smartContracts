@@ -1,17 +1,47 @@
 import { ethers } from 'hardhat';
 import hre from 'hardhat';
-import { parseUnits, formatUnits } from 'ethers';
+import { parseUnits, formatUnits, getAddress } from 'ethers';
 import fs from 'fs';
 import path from 'path';
 import { ADDRESS } from '../../../exports/address.config';
 import { bridgeConfigs } from '../config/stablecoinBridgeConfig';
 
 /**
+ * Reads the state of a freshly deployed bridge back from the chain and prints it.
+ * Throws if stopped() cannot be read or is not false, or if the bridge uses another source token.
+ */
+export async function readBackBridge(bridgeAddress: string, expectedSourceToken: string) {
+  const bridge = await ethers.getContractAt('StablecoinBridge', bridgeAddress);
+
+  let stopped: boolean;
+  try {
+    stopped = await bridge.stopped();
+  } catch (error) {
+    throw new Error(`Cannot read stopped() of bridge ${bridgeAddress}: ${(error as Error).message}`);
+  }
+  const eur = await bridge.eur();
+  const horizon = await bridge.horizon();
+  const limit = await bridge.limit();
+
+  console.log('On-chain state of the bridge:');
+  console.log(`  eur():     ${eur}`);
+  console.log(`  horizon(): ${horizon} (${new Date(Number(horizon) * 1000).toISOString()})`);
+  console.log(`  limit():   ${limit}`);
+  console.log(`  stopped(): ${stopped}`);
+
+  if (stopped !== false) throw new Error(`Bridge ${bridgeAddress} is already stopped`);
+  if (getAddress(eur) !== getAddress(expectedSourceToken)) {
+    throw new Error(`Bridge ${bridgeAddress} uses source token ${eur}, expected ${expectedSourceToken}`);
+  }
+}
+
+/**
  * Deploys a StablecoinBridge contract for a specified stablecoin.
  * @usage BRIDGE_KEY=<KEY> npx hardhat run scripts/deployment/deploy/deployBridge.ts --network <NETWORK>
  * Run with USE_FORK=true in .env and --network hardhat to use a forked mainnet network for testing.
+ * For a dry run without an RPC key see scripts/deployment/dryRunBridge.ts.
  */
-async function deployBridge() {
+export async function deployBridge() {
   try {
     const [deployer] = await ethers.getSigners();
     console.log('\nDeployer:', deployer.address);
@@ -65,6 +95,7 @@ async function deployBridge() {
     await bridge.waitForDeployment();
     const bridgeAddress = await bridge.getAddress();
     console.log(`Bridge deployed at: ${bridgeAddress}`);
+    await readBackBridge(bridgeAddress, config.sourceToken);
     console.log(`\n----------------------------------------\n`);
 
     const minFee = await dEURO.MIN_FEE();
@@ -113,15 +144,18 @@ async function deployBridge() {
 
     console.log(`Deployment information saved to: ${deploymentFile}`);
     console.log(`\nBridge deployment completed successfully!`);
+    return { ...deploymentInfo, approveTxHash: approveTx.hash, deploymentFile };
   } catch (error) {
     console.error('Deployment error:', error);
     process.exit(1);
   }
 }
 
-deployBridge()
-  .then(() => process.exit(0))
-  .catch((error) => {
-    console.error('Deployment error:', error);
-    process.exit(1);
-  });
+if (require.main === module) {
+  deployBridge()
+    .then(() => process.exit(0))
+    .catch((error) => {
+      console.error('Deployment error:', error);
+      process.exit(1);
+    });
+}
