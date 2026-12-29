@@ -45,7 +45,7 @@ export const bridgeConfigs: Record<string, StablecoinBridgeConfig> = {
   EURC: {
     name: "StablecoinBridgeEURC",
     sourceToken: "0x1aBaEA1f7C830bD89Acc67eC4af516284b1bC33c",
-    limitAmount: "10000000", // 10'000'000 limit
+    limitAmount: "1000000", // 1'000'000 limit
     durationWeeks: 104, // 2 years
     description: "EURC Bridge Jan 2027"
   }

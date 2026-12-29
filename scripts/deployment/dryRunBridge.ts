@@ -52,6 +52,11 @@ export async function runBridgeLifecycle(user: HardhatEthersSigner, holder: Hard
   const sourceAmount = parseUnits('1000', await source.decimals());
   const dEuroAmount = parseUnits('1000', await dEURO.decimals());
 
+  console.log('\nLimit:');
+  const limit = await bridge.limit();
+  const { limitAmount } = deployment.config;
+  assertStep(limit === parseUnits(limitAmount, 18), `limit() ${limit} = ${limitAmount} * 1e18`);
+
   console.log('\nHorizon:');
   const deployReceipt = await ethers.provider.getTransactionReceipt(deployment.deploymentTxHash!);
   const { timestamp } = (await ethers.provider.getBlock(deployReceipt!.blockNumber))!;

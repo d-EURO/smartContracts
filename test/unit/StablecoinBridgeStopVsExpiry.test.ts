@@ -7,7 +7,7 @@ import { bridgeConfigs } from '../../scripts/deployment/config/stablecoinBridgeC
 import { StablecoinBridge } from '../../typechain';
 
 const WEEKS = bridgeConfigs.EURC.durationWeeks;
-const LIMIT = floatToDec18(100_000);
+const LIMIT = ethers.parseEther(bridgeConfigs.EURC.limitAmount);
 const SOURCE_UNIT = 10n ** 6n; // the source token has 6 decimals, like EURC
 const DEURO_UNIT = 10n ** 18n;
 const OUTSTANDING = 5_000n; // dEURO minted through the bridge under test
@@ -104,6 +104,18 @@ describe('StablecoinBridge: emergency stop has the effect of expiry', () => {
     await expect(bridge.connect(user).mint(SOURCE_UNIT))
       .to.be.revertedWithCustomError(bridge, 'Expired')
       .withArgs(horizon + 1n, horizon);
+  });
+
+  it('mints up to the limit of 1,000,000 dEURO', async () => {
+    const { bridge, source, user } = await loadFixture(deployFixture);
+    expect(await bridge.limit()).to.equal(1_000_000n * DEURO_UNIT);
+
+    const remaining = (1_000_000n - OUTSTANDING) * SOURCE_UNIT;
+    await source.mint(user, remaining);
+    await source.connect(user).approve(bridge, remaining + 1n);
+    await expect(bridge.connect(user).mint(remaining + 1n)).to.be.revertedWithCustomError(bridge, 'Limit');
+    await bridge.connect(user).mint(remaining);
+    expect(await bridge.minted()).to.equal(await bridge.limit());
   });
 
   for (const { name, end, error } of ends) {
