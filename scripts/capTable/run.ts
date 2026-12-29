@@ -3,8 +3,10 @@ import fs from 'fs';
 import { parseArgs } from 'util';
 import { getChildFromSeed } from '../../helper/wallet';
 import {
+  BATCH_GAS_BOUND,
   EQUITY_ABI,
   HELPER_ABI,
+  TRANSACTION_GAS_CAP,
   createProvider,
   getChainId,
   read,
@@ -15,11 +17,9 @@ import {
   toInteger,
   withRetry,
 } from './common';
-import { BatchFile, toBatches } from './holders';
+import { BatchFile, DEFAULT_BATCH_SIZE, toBatches } from './holders';
 import { readStatus } from './status';
 
-/** Gas cap per transaction (EIP-7825). */
-const TRANSACTION_GAS_CAP = 16_777_216n;
 const INCLUSION_TIMEOUT = 10 * 60_000;
 
 /** Operator key: DEPLOYER_PRIVATE_KEY, else the first account of DEPLOYER_ACCOUNT_SEED, as in the Hardhat configuration. */
@@ -105,7 +105,19 @@ async function main() {
   if (!status.qualified) throw new Error('The helper is not qualified with the votes of the kept holder');
 
   const holders = await currentHolders(provider, status.equity, plan.batches.flat().map(toAddress));
-  const batches = toBatches(holders, toInteger('--batch-size', values['batch-size']) ?? plan.batchSize);
+  const encode = (batch: string[]) => HELPER_ABI.encodeFunctionData('restructure', [[status.keptHolder], batch]);
+  const estimate = (batch: string[], attempts?: number) =>
+    withRetry(() => provider.estimateGas({ from: status.operator, to: helper, data: encode(batch) }), attempts);
+
+  const batchSize = toInteger('--batch-size', values['batch-size']) ?? plan.batchSize;
+  let batches = toBatches(holders, batchSize);
+  // One transaction leaves no interval between batches, so a list slightly above the default size is not split if its
+  // gas stays within the bound. An endpoint that refuses the estimate, for example above the gas cap, means it does not.
+  if (batchSize === DEFAULT_BATCH_SIZE && batches.length === 2) {
+    const all = batches.flat();
+    const gas = await estimate(all, 2).catch(() => undefined);
+    if (gas !== undefined && gas <= BATCH_GAS_BOUND) batches = [all];
+  }
   console.log(
     `\n${holders.length} of ${plan.holderCount} listed addresses still hold shares: ${batches.length} batches`,
   );
@@ -123,8 +135,7 @@ async function main() {
 
   for (const [i, batch] of batches.entries()) {
     const label = `Batch ${i + 1}/${batches.length} (${batch.length} entries)`;
-    const data = HELPER_ABI.encodeFunctionData('restructure', [[status.keptHolder], batch]);
-    const gas = await withRetry(() => provider.estimateGas({ from: status.operator, to: helper, data }));
+    const gas = await estimate(batch);
     if (gas > TRANSACTION_GAS_CAP) {
       throw new Error(`${label} needs ${gas} gas, more than ${TRANSACTION_GAS_CAP}: use a smaller --batch-size`);
     }
@@ -135,7 +146,7 @@ async function main() {
 
     const margin = (gas * 12n) / 10n;
     const gasLimit = margin > TRANSACTION_GAS_CAP ? TRANSACTION_GAS_CAP : margin;
-    const request = { chainId, nonce: firstNonce + i, to: helper, data, gasLimit };
+    const request = { chainId, nonce: firstNonce + i, to: helper, data: encode(batch), gasLimit };
     const receipt = await sendAndWait(wallet, provider, submitProvider, request);
     if (receipt.status !== 1) throw new Error(`${label} reverted: ${receipt.hash}`);
     console.log(`${label}: ${receipt.hash}`);

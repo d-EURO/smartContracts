@@ -139,7 +139,7 @@ An address that delegates to itself has the same votes as one without a delegate
 
 Check the qualification of the helper. The call returns nothing on success and reverts with `NotQualified` when the
 votes do not suffice. When the kept holder does not delegate to the helper, it reverts without a reason, or runs out of
-gas if the delegation is circular, for example to the kept holder itself:
+gas if the delegation is circular, for example to the kept holder itself. `restructure` fails in the same way:
 
 ```shell
 cast call <EQUITY> "checkQualified(address,address[])" <HELPER> "[<KEPT_HOLDER>]" --rpc-url $RPC_URL
@@ -147,7 +147,9 @@ cast call <EQUITY> "checkQualified(address,address[])" <HELPER> "[<KEPT_HOLDER>]
 
 ## 5. Run the batches
 
-Start when `status.ts` prints `Minter: yes` and `Qualified: yes`.
+Start when `status.ts` prints `Minter: yes` and `Qualified: yes`. Before the period is over, `restructure` reverts with
+`NotMinter` of the dEURO contract. Only while the equity is already below 1,000 dEURO does the contract need no minter
+right, because it then withdraws nothing; `run.ts` requires the right in any case.
 
 1. Build the list: `npx ts-node scripts/capTable/holders.ts`. It derives the holders from all `Transfer` events, compares
    every balance with `balanceOf` and stops when the balances do not add up to the total supply. The largest balances
@@ -167,8 +169,35 @@ that offers it with `--submit-rpc <URL>` or `SUBMIT_RPC_URL`.
 One transaction may use at most 16,777,216 gas (EIP-7825). This is the limit for the size of a batch, whatever the block
 gas limit is.
 
-**Measured gas per batch:** the default size is the constant `DEFAULT_BATCH_SIZE` in `scripts/capTable/holders.ts`, and
-`run.ts` estimates the gas of each batch and refuses one above the limit. Use `--batch-size` for smaller batches.
+**Measured gas per batch:** on a fork of mainnet at block 26,736,872, with 1,100 holders besides the kept holder:
+
+| Batches | Entries       | Estimated gas per batch         | Gas used per batch              | Total gas used |
+| ------- | ------------- | ------------------------------- | ------------------------------- | -------------- |
+| 1       | 1,100         | 14,440,691 (86 % of the limit)  | 11,386,995                      | 11,386,995     |
+| 3       | 400, 400, 300 | 5,311,424, 5,311,398, 4,011,244 | 4,196,680, 4,196,660, 3,169,378 | 11,562,718     |
+
+Mainnet nodes estimated 14,462,011 gas for the same 1,100 entries.
+
+The gas limit matters and not the gas used, because refunds are granted only at the end of the transaction. The default
+size is the constant `DEFAULT_BATCH_SIZE` in `scripts/capTable/holders.ts`: 1,100 entries, whose estimate stays within
+90 % of the limit. A complete list in one transaction leaves no interval between batches in which shares could move.
+Therefore `run.ts` does not split a list slightly above the default size if its estimate stays within the same 90 %, even
+though `holders.ts` reports two batches. `run.ts` estimates the gas of each batch before sending and refuses one above
+the limit. Use `--batch-size` for smaller batches.
+
+### Fork test
+
+`test/fork/CapTableRestructuringForkTests.ts` runs the whole procedure with the current holder list on a fork of mainnet
+and measures the gas. It is not part of `npm test` and is skipped unless `FORK_TEST=true` is set:
+
+```shell
+FORK_TEST=true RPC_URL=<URL> KEPT_HOLDER=<KEPT_HOLDER> \
+  npx hardhat test test/fork/CapTableRestructuringForkTests.ts
+```
+
+`RPC_URL` has to answer `eth_getLogs` for 10,000 blocks per call. Optional: `FORK_RPC_URL`, another endpoint for the state
+of the fork, which has to serve the state of the chosen block; `BLOCK`, by default a recent one. The test needs about
+8 GB of memory. The first run takes 10 to 15 minutes on public endpoints, later runs continue from the stored scan.
 
 ## 6. Verify completeness
 
@@ -205,7 +234,7 @@ registered as a minter, but has no function left that uses the right. Afterwards
 | Shares move in the same block, just before a batch       | The old entry burns 0, the rest of the batch works.                                                                         | Build a new list, run another batch.           |
 | Shares are sent to the kept holder                       | They count as its balance and stay there.                                                                                   | None.                                          |
 | dEURO is sent to the reserve                             | Harmless: the helper computes the amount from the state at execution. The equity grows.                                     | None.                                          |
-| dEURO is sent to the helper                              | Harmless: the checks compare with the balance before the batch. The amount stays in the helper for good.                    | None.                                          |
+| dEURO is sent to the helper                              | Harmless: the checks compare with the balance before the batch. The amount stays there: the helper has no function to move it. | None.                                          |
 | Somebody invests in the same block                       | Harmless: the equity is below 1,000 dEURO only within the transaction of the batch. New shares appear in the next list.      | Build a new list, run another batch.           |
 | Somebody redeems in the same block                       | Harmless: the amount is computed at execution, and the redeemed shares are gone.                                            | None.                                          |
 | The application is denied                                | The helper does not become a minter; the fee is lost.                                                                       | Suggest it again; anticipate with `votes.ts`.  |

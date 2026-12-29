@@ -45,6 +45,10 @@ export const HELPER_ABI = new Interface([
 /** Equity.QUORUM is private: 200 basis points of all votes. */
 export const QUORUM_BPS = 200n;
 
+/** Gas cap per transaction (EIP-7825), and the share of it that the estimated gas of a regular batch may use. */
+export const TRANSACTION_GAS_CAP = 16_777_216n;
+export const BATCH_GAS_BOUND = (TRANSACTION_GAS_CAP * 90n) / 100n;
+
 /** Multicall3 has the same address on all major chains. */
 const MULTICALL3 = '0xcA11bde05977b3631167028862bE2a173976CA11';
 const MULTICALL3_ABI = new Interface([

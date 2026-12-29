@@ -17,10 +17,10 @@ import {
 } from './common';
 
 /**
- * Entries per batch, set from the gas measurement in the tests: a full batch has to stay well below the gas cap of
- * 16,777,216 per transaction (EIP-7825).
+ * Entries per batch: the largest multiple of 50 whose gas estimate on mainnet stays within 90 % of the gas cap per
+ * transaction. test/fork/CapTableRestructuringForkTests.ts measures it.
  */
-export const DEFAULT_BATCH_SIZE = 400;
+export const DEFAULT_BATCH_SIZE = 1100;
 
 /** First block that is scanned for Transfer events, by chain. No Transfer event of Equity exists before it. */
 const START_BLOCK: Record<number, number> = { 1: 22_080_000 };
