@@ -1,4 +1,4 @@
-import { Provider, Wallet, formatUnits } from 'ethers';
+import { JsonRpcProvider, Provider, Transaction, TransactionReceipt, Wallet, formatUnits, isError } from 'ethers';
 import fs from 'fs';
 import { parseArgs } from 'util';
 import { getChildFromSeed } from '../../helper/wallet';
@@ -20,6 +20,7 @@ import { readStatus } from './status';
 
 /** Gas cap per transaction (EIP-7825). */
 const TRANSACTION_GAS_CAP = 16_777_216n;
+const INCLUSION_TIMEOUT = 10 * 60_000;
 
 /** Operator key: DEPLOYER_PRIVATE_KEY, else the first account of DEPLOYER_ACCOUNT_SEED, as in the Hardhat configuration. */
 function operatorKey(): string {
@@ -39,6 +40,38 @@ async function currentHolders(provider: Provider, equity: string, addresses: str
     block,
   );
   return unique.map((address, i) => ({ address, balance: balances[i] })).filter(({ balance }) => balance > 0n);
+}
+
+/**
+ * Signs a transaction with the next confirmed nonce, submits it once and waits until it is included. A second run after
+ * an error uses the same nonce, so that at most one of the two transactions can be executed.
+ */
+async function sendAndWait(
+  wallet: Wallet,
+  provider: Provider,
+  submitProvider: JsonRpcProvider,
+  request: { chainId: number; to: string; data: string; gasLimit: bigint },
+): Promise<TransactionReceipt> {
+  const nonce = await withRetry(() => provider.getTransactionCount(wallet.address, 'latest'));
+  const { maxFeePerGas, maxPriorityFeePerGas } = await withRetry(() => provider.getFeeData());
+  if (maxFeePerGas === null || maxPriorityFeePerGas === null) throw new Error('The endpoint reports no EIP-1559 fees');
+  const signed = await wallet.signTransaction({ ...request, type: 2, nonce, maxFeePerGas, maxPriorityFeePerGas });
+  const hash = Transaction.from(signed).hash!;
+  console.log(`Submitting ${hash} with nonce ${nonce}`);
+  try {
+    await submitProvider.send('eth_sendRawTransaction', [signed]);
+  } catch (error) {
+    if (!isError(error, 'TIMEOUT')) throw error;
+    console.log('No answer to the submission, the transaction may have been accepted');
+  }
+
+  const deadline = Date.now() + INCLUSION_TIMEOUT;
+  while (Date.now() < deadline) {
+    const receipt = await withRetry(() => provider.getTransactionReceipt(hash));
+    if (receipt) return receipt;
+    await new Promise((resolve) => setTimeout(resolve, 4_000));
+  }
+  throw new Error(`${hash} was not included in time. It can still be included: check it before the next run.`);
 }
 
 /**
@@ -79,14 +112,11 @@ async function main() {
   );
   console.log(values.send ? 'Sending transactions' : 'Simulation only, use --send to send the transactions');
 
-  let wallet: Wallet | undefined;
-  if (values.send) {
-    const submitUrl = values['submit-rpc'] ?? process.env.SUBMIT_RPC_URL;
-    const submitProvider = submitUrl ? createProvider(submitUrl) : provider;
-    if ((await getChainId(submitProvider)) !== chainId) throw new Error('--submit-rpc is an endpoint of another chain');
-    wallet = new Wallet(operatorKey(), submitProvider);
-    if (wallet.address !== status.operator)
-      throw new Error(`The key is not the one of the operator ${status.operator}`);
+  const submitUrl = values['submit-rpc'] ?? process.env.SUBMIT_RPC_URL;
+  const submitProvider = submitUrl ? createProvider(submitUrl) : provider;
+  const wallet = values.send ? new Wallet(operatorKey()) : undefined;
+  if (wallet && wallet.address !== status.operator) {
+    throw new Error(`The key is not the one of the operator ${status.operator}`);
   }
 
   for (const [i, batch] of batches.entries()) {
@@ -103,11 +133,9 @@ async function main() {
 
     const margin = (gas * 12n) / 10n;
     const gasLimit = margin > TRANSACTION_GAS_CAP ? TRANSACTION_GAS_CAP : margin;
-    // Not repeated on an error: the transaction may have been accepted although the answer was lost.
-    const transaction = await wallet.sendTransaction({ to: helper, data, gasLimit });
-    console.log(`${label}: sent ${transaction.hash}`);
-    const receipt = await transaction.wait();
-    if (!receipt || receipt.status !== 1) throw new Error(`${label} failed`);
+    const receipt = await sendAndWait(wallet, provider, submitProvider, { chainId, to: helper, data, gasLimit });
+    if (receipt.status !== 1) throw new Error(`${label} reverted: ${receipt.hash}`);
+    console.log(`${label}: ${receipt.hash}`);
     const event = receipt.logs
       .filter((log) => log.address === helper)
       .map((log) => HELPER_ABI.parseLog(log))
