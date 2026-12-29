@@ -14,7 +14,7 @@ describe('Bridge deployment read-back', () => {
   before(async () => {
     dEURO = await ethers.deployContract('DecentralizedEURO', [10 * 86400]);
     source = await ethers.deployContract('TestToken', ['Source Euro', 'SEUR', 6]);
-    bridge = await ethers.deployContract('StablecoinBridge', [source, dEURO, floatToDec18(100_000), 50]);
+    bridge = await ethers.deployContract('StablecoinBridge', [source, dEURO, floatToDec18(100_000), 104]);
   });
 
   it('has a checksummed source token in every bridge config', () => {
@@ -32,7 +32,7 @@ describe('Bridge deployment read-back', () => {
       source,
       dEURO,
       floatToDec18(100_000),
-      50,
+      104,
       0,
       0,
     ]);

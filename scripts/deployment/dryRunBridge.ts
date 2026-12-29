@@ -8,6 +8,7 @@ import { bridgeConfigs } from './config/stablecoinBridgeConfig';
 import { deployBridge } from './deploy/deployBridge';
 
 const LOCAL_CHAIN_ID = 31337;
+const WEEK = 7 * 86400;
 
 async function assertLocalChain() {
   const { chainId } = await ethers.provider.getNetwork();
@@ -22,7 +23,8 @@ function assertStep(condition: boolean, message: string) {
 }
 
 /**
- * Runs deployBridge() and walks the new bridge through its life: application period, mint, emergency stop, burn.
+ * Runs deployBridge() and walks the new bridge through its life: application period, mint, and then both ends,
+ * expiry and emergency stop, from the same state: mint reverts and burn still pays out.
  * @param user    Holds source tokens
  * @param holder  Holds at least 10% of the voting power
  */
@@ -50,6 +52,15 @@ export async function runBridgeLifecycle(user: HardhatEthersSigner, holder: Hard
   const sourceAmount = parseUnits('1000', await source.decimals());
   const dEuroAmount = parseUnits('1000', await dEURO.decimals());
 
+  console.log('\nHorizon:');
+  const deployReceipt = await ethers.provider.getTransactionReceipt(deployment.deploymentTxHash!);
+  const { timestamp } = (await ethers.provider.getBlock(deployReceipt!.blockNumber))!;
+  const weeks = deployment.config.durationWeeks;
+  const horizon = await bridge.horizon();
+  const expected = timestamp + weeks * WEEK;
+  console.log(`  Deployment block timestamp: ${timestamp} (${new Date(timestamp * 1000).toISOString()})`);
+  assertStep(horizon === BigInt(expected), `horizon() ${horizon} = ${timestamp} + ${weeks} * ${WEEK}`);
+
   console.log('\nApplication period:');
   assertStep(!(await dEURO.isMinter(bridge)), 'the bridge is no minter during the application period');
   await helpers.time.increase(await dEURO.MIN_APPLICATION_PERIOD());
@@ -62,25 +73,35 @@ export async function runBridgeLifecycle(user: HardhatEthersSigner, holder: Hard
   assertStep((await dEURO.balanceOf(user)) - dEuroBefore === dEuroAmount, 'mint pays out 1000 dEURO');
   assertStep((await bridge.minted()) === dEuroAmount, 'minted() is 1000 dEURO');
 
-  console.log('\nEmergency stop:');
+  const assertOnlyBurnWorks = async (expectedError: string) => {
+    let mintError = '';
+    try {
+      await (await bridge.connect(user).mint(sourceAmount)).wait();
+    } catch (error) {
+      mintError = (error as Error).message;
+    }
+    assertStep(mintError.includes(`${expectedError}(`), `mint reverts with ${expectedError}`);
+    const sourceBefore = await source.balanceOf(user);
+    await (await dEURO.connect(user).approve(bridge, dEuroAmount)).wait();
+    await (await bridge.connect(user).burn(dEuroAmount)).wait();
+    assertStep((await source.balanceOf(user)) - sourceBefore === sourceAmount, 'burn pays out 1000 source tokens');
+    assertStep((await bridge.minted()) === 0n, 'minted() is 0');
+  };
+
+  console.log('\nExpiry:');
+  const beforeExpiry = await helpers.takeSnapshot();
+  await helpers.time.increaseTo(horizon + 1n);
+  console.log(`  Time: ${new Date((await helpers.time.latest()) * 1000).toISOString()}`);
+  await assertOnlyBurnWorks('Expired');
+  await beforeExpiry.restore();
+
+  console.log('\nEmergency stop (from the state before the expiry):');
+  console.log(`  Time: ${new Date((await helpers.time.latest()) * 1000).toISOString()}`);
   const reserve = await ethers.getContractAt('Equity', await dEURO.reserve());
   console.log(`  Voting power of ${holder.address}: ${formatUnits(await reserve.relativeVotes(holder), 16)} %`);
   await (await bridge.connect(holder).emergencyStop([], 'Dry run')).wait();
   assertStep(await bridge.stopped(), 'stopped() is true');
-  let mintError = '';
-  try {
-    await (await bridge.connect(user).mint(sourceAmount)).wait();
-  } catch (error) {
-    mintError = (error as Error).message;
-  }
-  assertStep(mintError.includes('Stopped()'), 'mint reverts with Stopped()');
-
-  console.log('\nBurn after the stop:');
-  const sourceBefore = await source.balanceOf(user);
-  await (await dEURO.connect(user).approve(bridge, dEuroAmount)).wait();
-  await (await bridge.connect(user).burn(dEuroAmount)).wait();
-  assertStep((await source.balanceOf(user)) - sourceBefore === sourceAmount, 'burn pays out 1000 source tokens');
-  assertStep((await bridge.minted()) === 0n, 'minted() is 0');
+  await assertOnlyBurnWorks('Stopped');
 
   console.log('\nDry run completed successfully!');
 }

@@ -3,9 +3,10 @@ import { ethers } from 'hardhat';
 import { loadFixture, mine, time } from '@nomicfoundation/hardhat-network-helpers';
 import { ContractTransactionResponse } from 'ethers';
 import { floatToDec18 } from '../../scripts/utils/math';
+import { bridgeConfigs } from '../../scripts/deployment/config/stablecoinBridgeConfig';
 import { StablecoinBridge } from '../../typechain';
 
-const WEEKS = 30;
+const WEEKS = bridgeConfigs.EURC.durationWeeks;
 const LIMIT = floatToDec18(100_000);
 const SOURCE_UNIT = 10n ** 6n; // the source token has 6 decimals, like EURC
 const DEURO_UNIT = 10n ** 18n;
@@ -90,6 +91,21 @@ const ends = [
 ];
 
 describe('StablecoinBridge: emergency stop has the effect of expiry', () => {
+  it('mints until the horizon, 104 weeks after the deployment', async () => {
+    const { bridge, user } = await loadFixture(deployFixture);
+    const receipt = await bridge.deploymentTransaction()!.wait();
+    const { timestamp } = (await ethers.provider.getBlock(receipt!.blockNumber))!;
+    const horizon = await bridge.horizon();
+    expect(horizon).to.equal(timestamp + 104 * 604_800);
+
+    await time.setNextBlockTimestamp(horizon);
+    await bridge.connect(user).mint(SOURCE_UNIT);
+    await time.setNextBlockTimestamp(horizon + 1n);
+    await expect(bridge.connect(user).mint(SOURCE_UNIT))
+      .to.be.revertedWithCustomError(bridge, 'Expired')
+      .withArgs(horizon + 1n, horizon);
+  });
+
   for (const { name, end, error } of ends) {
     describe(`after ${name}`, () => {
       let fixture: Fixture;
