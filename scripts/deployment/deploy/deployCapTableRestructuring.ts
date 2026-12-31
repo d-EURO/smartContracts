@@ -38,6 +38,13 @@ async function deployCapTableRestructuring() {
   const minFee = await dEURO.MIN_FEE();
   const minApplicationPeriod = await dEURO.MIN_APPLICATION_PERIOD();
   const network = hre.network.name;
+  // Without characters that a shell would interpret between double quotes.
+  const message =
+    `Cap table restructuring helper: burns the complete nDEPS balance of every address except the kept holder ` +
+    `${keptHolder}, without any compensation, by calling Equity.restructureCapTable in batches. Afterwards the kept ` +
+    `holder is the only nDEPS holder. For each batch the helper uses its minter right to withdraw dEURO from the ` +
+    `reserve and returns the same amount within the same transaction. It mints no dEURO. Only the operator ` +
+    `${operator} can run it. Source code: contract ${helperAddress} on the block explorer.`;
   console.log(`\n----------------------------------------\n`);
   console.log('Next steps (not executed by this script):');
   console.log('\n1. Verify the contract:');
@@ -46,10 +53,10 @@ async function deployCapTableRestructuring() {
     `\n2. Suggest it as a minter (fee: ${formatUnits(minFee, 18)} dEURO, period: ${Number(minApplicationPeriod) / 86400} days):`,
   );
   console.log(`dEURO.approve(${dEuroAddress}, ${minFee})`);
-  console.log(`dEURO.suggestMinter(${helperAddress}, ${minApplicationPeriod}, ${minFee}, "Cap Table Restructuring")`);
+  console.log(`dEURO.suggestMinter(${helperAddress}, ${minApplicationPeriod}, ${minFee}, "${message}")`);
   console.log('or with the existing script, which works for any minter:');
   console.log(
-    `BRIDGE_ADDRESS=${helperAddress} DESCRIPTION="Cap Table Restructuring" npx hardhat run scripts/deployment/deploy/suggestMinterForBridge.ts --network ${network}`,
+    `BRIDGE_ADDRESS=${helperAddress} DESCRIPTION="${message}" npx hardhat run scripts/deployment/deploy/suggestMinterForBridge.ts --network ${network}`,
   );
   console.log('\n3. Delegate the votes of the kept holder, sent by the kept holder:');
   console.log(`Equity.delegateVoteTo(${helperAddress})`);

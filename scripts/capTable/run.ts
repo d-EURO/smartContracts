@@ -22,6 +22,20 @@ import { readStatus } from './status';
 
 const INCLUSION_TIMEOUT = 10 * 60_000;
 
+/** The endpoint that signed transactions are submitted to. */
+export type SubmitProvider = Pick<JsonRpcProvider, 'send'>;
+
+export interface RunOptions {
+  provider: Provider;
+  submitProvider: SubmitProvider;
+  helper: string;
+  plan: BatchFile;
+  /** Default: only simulate. */
+  send?: boolean;
+  /** Default: the batch size of the plan. */
+  batchSize?: number;
+}
+
 /** Operator key: DEPLOYER_PRIVATE_KEY, else the first account of DEPLOYER_ACCOUNT_SEED, as in the Hardhat configuration. */
 function operatorKey(): string {
   const { DEPLOYER_PRIVATE_KEY, DEPLOYER_ACCOUNT_SEED } = process.env;
@@ -49,7 +63,7 @@ async function currentHolders(provider: Provider, equity: string, addresses: str
 async function sendAndWait(
   wallet: Wallet,
   provider: Provider,
-  submitProvider: JsonRpcProvider,
+  submitProvider: SubmitProvider,
   request: { chainId: number; nonce: number; to: string; data: string; gasLimit: bigint },
 ): Promise<TransactionReceipt> {
   const { maxFeePerGas, maxPriorityFeePerGas } = await withRetry(() => provider.getFeeData());
@@ -73,27 +87,9 @@ async function sendAndWait(
   throw new Error(`${hash} was not included in time. It can still be included: check it before the next run.`);
 }
 
-/**
- * Runs the batches of a file written by holders.ts through `restructure`. Without --send it only simulates them.
- * @usage RPC_URL=<URL> HELPER_ADDRESS=<ADDRESS> npx ts-node scripts/capTable/run.ts --file <FILE>
- *        [--send] [--submit-rpc <URL>] [--helper <ADDRESS>] [--batch-size <NUMBER>] [--rpc <URL>]
- * --submit-rpc (SUBMIT_RPC_URL) is the endpoint the transactions are sent to, for example a private one.
- */
-async function main() {
-  const { values } = parseArgs({
-    options: {
-      file: { type: 'string' },
-      send: { type: 'boolean' },
-      'submit-rpc': { type: 'string' },
-      helper: { type: 'string' },
-      'batch-size': { type: 'string' },
-      rpc: { type: 'string' },
-    },
-  });
-  if (!values.file) throw new Error('Missing --file <FILE>, written by holders.ts');
-  const plan = JSON.parse(fs.readFileSync(values.file, 'utf8')) as BatchFile;
-  const provider = createProvider(values.rpc);
-  const helper = requireAddress('helper (--helper or HELPER_ADDRESS)', values.helper ?? process.env.HELPER_ADDRESS);
+/** Simulates the batches of a plan or, with `send`, sends them one after the other and stops at the first error. */
+export async function runBatches(options: RunOptions) {
+  const { provider, submitProvider, helper, plan, send } = options;
   const status = await readStatus(provider, helper, await withRetry(() => provider.getBlockNumber()));
 
   const chainId = await getChainId(provider);
@@ -109,7 +105,7 @@ async function main() {
   const estimate = (batch: string[], attempts?: number) =>
     withRetry(() => provider.estimateGas({ from: status.operator, to: helper, data: encode(batch) }), attempts);
 
-  const batchSize = toInteger('--batch-size', values['batch-size']) ?? plan.batchSize;
+  const batchSize = options.batchSize ?? plan.batchSize;
   let batches = toBatches(holders, batchSize);
   // One transaction leaves no interval between batches, so a list slightly above the default size is not split if its
   // gas stays within the bound. An endpoint that refuses the estimate, for example above the gas cap, means it does not.
@@ -121,11 +117,9 @@ async function main() {
   console.log(
     `\n${holders.length} of ${plan.holderCount} listed addresses still hold shares: ${batches.length} batches`,
   );
-  console.log(values.send ? 'Sending transactions' : 'Simulation only, use --send to send the transactions');
+  console.log(send ? 'Sending transactions' : 'Simulation only, use --send to send the transactions');
 
-  const submitUrl = values['submit-rpc'] ?? process.env.SUBMIT_RPC_URL;
-  const submitProvider = submitUrl ? createProvider(submitUrl) : provider;
-  const wallet = values.send ? new Wallet(operatorKey()) : undefined;
+  const wallet = send ? new Wallet(operatorKey()) : undefined;
   if (wallet && wallet.address !== status.operator) {
     throw new Error(`The key is not the one of the operator ${status.operator}`);
   }
@@ -160,7 +154,38 @@ async function main() {
   const block = await withRetry(() => provider.getBlockNumber());
   const remaining = await read<bigint>(provider, { target: helper, abi: HELPER_ABI, method: 'remainingShares' }, block);
   console.log(`\nRemaining shares at block ${block}: ${formatUnits(remaining, 18)} nDEPS`);
-  if (remaining > 0n && values.send) console.log('Build a new holder list with holders.ts and run again.');
+  if (remaining > 0n && send) console.log('Build a new holder list with holders.ts and run again.');
+}
+
+/**
+ * Runs the batches of a file written by holders.ts through `restructure`. Without --send it only simulates them.
+ * @usage RPC_URL=<URL> HELPER_ADDRESS=<ADDRESS> npx ts-node scripts/capTable/run.ts --file <FILE>
+ *        [--send] [--submit-rpc <URL>] [--helper <ADDRESS>] [--batch-size <NUMBER>] [--rpc <URL>]
+ * --submit-rpc (SUBMIT_RPC_URL) is the endpoint the transactions are sent to, for example a private one.
+ */
+async function main() {
+  const { values } = parseArgs({
+    options: {
+      file: { type: 'string' },
+      send: { type: 'boolean' },
+      'submit-rpc': { type: 'string' },
+      helper: { type: 'string' },
+      'batch-size': { type: 'string' },
+      rpc: { type: 'string' },
+    },
+  });
+  if (!values.file) throw new Error('Missing --file <FILE>, written by holders.ts');
+  const plan = JSON.parse(fs.readFileSync(values.file, 'utf8')) as BatchFile;
+  const provider = createProvider(values.rpc);
+  const submitUrl = values['submit-rpc'] ?? process.env.SUBMIT_RPC_URL;
+  await runBatches({
+    provider,
+    submitProvider: submitUrl ? createProvider(submitUrl) : provider,
+    helper: requireAddress('helper (--helper or HELPER_ADDRESS)', values.helper ?? process.env.HELPER_ADDRESS),
+    plan,
+    send: values.send,
+    batchSize: toInteger('--batch-size', values['batch-size']),
+  });
 }
 
 if (require.main === module) runScript(main);

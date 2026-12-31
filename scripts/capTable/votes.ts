@@ -103,6 +103,37 @@ export function reachesQuorum(votes: bigint, totalVotes: bigint): boolean {
   return votes * 10_000n >= QUORUM_BPS * totalVotes;
 }
 
+export interface VoteSummary {
+  kept: VoteEntry;
+  /** The CapTableRestructuring contract, if its address is given: it has no function to deny a minter. */
+  helper?: VoteEntry;
+  /** Votes of all addresses except the kept holder and the helper, also of those that are not in the report. */
+  pooled: bigint;
+  /** See countToQuorum, without the kept holder and the helper. */
+  count?: number;
+  /** Addresses except the kept holder and the helper that reach the quorum with the existing delegations. */
+  qualified: VoteEntry[];
+}
+
+/** What the addresses other than the kept holder could do with their votes. The report has to contain the kept holder. */
+export function summarizeVotes(
+  { entries, totalVotes }: VoteReport,
+  keptHolder: string,
+  helperAddress?: string,
+): VoteSummary {
+  const kept = entries.find(({ address }) => address === keptHolder)!;
+  const helper = entries.find(({ address }) => address === helperAddress);
+  const others = entries.filter((entry) => entry !== kept && entry !== helper);
+  return {
+    kept,
+    helper,
+    // Taken from the totals, so this figure is complete even when only some addresses were given.
+    pooled: totalVotes - kept.votes - (helper?.votes ?? 0n),
+    count: countToQuorum(others, totalVotes),
+    qualified: others.filter(({ commanded }) => reachesQuorum(commanded, totalVotes)),
+  };
+}
+
 export function formatShare(votes: bigint, totalVotes: bigint): string {
   if (totalVotes === 0n) return 'n/a';
   const bps = (votes * 10_000n) / totalVotes;
@@ -113,8 +144,9 @@ export function formatShare(votes: bigint, totalVotes: bigint): string {
  * Prints votes, delegations and vote shares, and the share that all addresses except the kept holder could pool.
  * @usage RPC_URL=<URL> KEPT_HOLDER=<ADDRESS> npx ts-node scripts/capTable/votes.ts [<ADDRESS> ...]
  *        [--file <FILE>] [--all] [--top <NUMBER>] [--rpc <URL>] [--kept <ADDRESS>] [--block <NUMBER>]
- *        [--equity <ADDRESS>]
+ *        [--equity <ADDRESS>] [--helper <ADDRESS>]
  * --file reads addresses from any text or JSON file, --all takes every current holder (see holders.ts).
+ * --helper (HELPER_ADDRESS) lists the CapTableRestructuring contract separately from the other addresses.
  */
 async function main() {
   const { values, positionals } = parseArgs({
@@ -127,17 +159,21 @@ async function main() {
       kept: { type: 'string' },
       block: { type: 'string' },
       equity: { type: 'string' },
+      helper: { type: 'string' },
     },
   });
   const provider = createProvider(values.rpc);
   const chainId = await getChainId(provider);
   const equity = equityAddress(chainId, values.equity);
   const keptHolder = requireAddress('kept holder (--kept or KEPT_HOLDER)', values.kept ?? process.env.KEPT_HOLDER);
+  const helperValue = values.helper || process.env.HELPER_ADDRESS;
+  const helperAddress = helperValue ? toAddress(helperValue) : undefined;
   const block =
     toInteger('--block', values.block ?? process.env.BLOCK) ?? (await withRetry(() => provider.getBlockNumber()));
   const top = toInteger('--top', values.top);
 
   const addresses = [keptHolder, ...positionals.map(toAddress)];
+  if (helperAddress) addresses.push(helperAddress);
   if (values.file) {
     addresses.push(...(fs.readFileSync(values.file, 'utf8').match(/\b0x[0-9a-fA-F]{40}\b/g) ?? []).map(toAddress));
   }
@@ -153,13 +189,13 @@ async function main() {
     addresses.push(...list.holders.map(({ address }) => address));
   }
 
-  const { entries, totalVotes } = await computeVotes(provider, equity, addresses, block);
-  const kept = entries.find(({ address }) => address === keptHolder)!;
-  const others = entries.filter((entry) => entry !== kept);
+  const report = await computeVotes(provider, equity, addresses, block);
+  const { entries, totalVotes } = report;
+  const { kept, helper, pooled, count, qualified } = summarizeVotes(report, keptHolder, helperAddress);
 
   console.log(`\nBlock ${block}, ${entries.length} addresses including delegates\n`);
   for (const entry of top ? entries.slice(0, top) : entries) {
-    console.log(entry.address + (entry === kept ? ' (kept holder)' : ''));
+    console.log(entry.address + (entry === kept ? ' (kept holder)' : entry === helper ? ' (helper)' : ''));
     console.log(`  Balance:       ${formatUnits(entry.balance, 18)} nDEPS`);
     console.log(`  Votes:         ${entry.votes}`);
     console.log(`  Share:         ${formatShare(entry.votes, totalVotes)}`);
@@ -167,13 +203,11 @@ async function main() {
     console.log(`  With support:  ${formatShare(entry.commanded, totalVotes)}`);
   }
 
-  // Taken from the totals, so this figure is complete even when only some addresses were given.
-  const pooled = totalVotes - kept.votes;
-  const count = countToQuorum(others, totalVotes);
-  const qualified = others.filter(({ commanded }) => reachesQuorum(commanded, totalVotes));
-
   console.log(`\nTotal votes:                      ${totalVotes}`);
   console.log(`Kept holder:                      ${formatShare(kept.votes, totalVotes)}`);
+  if (helper) {
+    console.log(`Helper with delegated votes:      ${formatShare(helper.commanded, totalVotes)}, cannot deny a minter`);
+  }
   console.log(`All other addresses together:     ${formatShare(pooled, totalVotes)}`);
   console.log(`They could reach the 2 % quorum:  ${reachesQuorum(pooled, totalVotes) ? 'yes' : 'no'}`);
   console.log(`Already at the quorum by now:     ${qualified.length} other addresses, with existing delegations`);
