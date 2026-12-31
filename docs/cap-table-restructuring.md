@@ -6,12 +6,18 @@ Operator runbook for the `CapTableRestructuring` contract and the scripts in `sc
 
 `Equity.restructureCapTable` burns the complete nDEPS balance of listed addresses. It works only while the equity is
 below 1,000 dEURO, and only for a caller with at least 2 % of all votes, delegated votes included. The helper contract
-makes this function usable without leaving the system in a low-equity state: within one transaction it moves the equity
-above that threshold from the reserve to itself, burns one batch of balances and moves the same amount back.
+makes this function usable without lowering the equity beyond a transaction: within one transaction it moves the equity
+above that threshold from the reserve to itself, burns one batch of balances and moves the same amount back. If the
+equity was already below 1,000 dEURO before, it stays there; see [Equity below 1,000 dEURO](#equity-below-1000-deuro).
 
 **Effect:** at the end exactly one address, the kept holder, has nDEPS. The balance of every other address is burned,
 including those of contracts such as the DEPS wrapper, liquidity pools and bridges. The helper pays out and mints
-nothing.
+nothing:
+
+- Holders whose balance is burned receive nothing from the helper.
+- The claim on the equity, which all holders shared before, belongs to the kept holder alone afterwards.
+- Whoever invests before `finalize()` can have the new shares burned by a further batch. The invested dEURO stay in the
+  reserve and are not refunded.
 
 Every batch reverts as a whole unless afterwards
 
@@ -26,11 +32,14 @@ kept holder reverts, and the helper has no other function that uses its minter r
 ## Prerequisites
 
 - Node.js and the dependencies of the repository (`yarn install`), and the contracts compiled (`yarn run compile`).
-- An Ethereum RPC endpoint in `RPC_URL`, or `ALCHEMY_API_KEY`. The scripts work with endpoints that limit
-  `eth_getLogs` to 10,000 blocks per call.
+- For the scripts in `scripts/capTable`: an Ethereum RPC endpoint in `RPC_URL`, or `ALCHEMY_API_KEY`. They work with
+  endpoints that limit `eth_getLogs` to 10,000 blocks per call.
+- For steps 1 and 2: `ALCHEMY_API_KEY`. `--network mainnet` uses only this key (`hardhat.config.ts`) and ignores
+  `RPC_URL`.
 - The operator account, with ETH for gas. Its key is read from `DEPLOYER_PRIVATE_KEY` or `DEPLOYER_ACCOUNT_SEED`.
 - An applicant account with at least 1,000 dEURO for the application fee. It can be the operator.
-- Access to the kept holder, which has to send one transaction. It needs at least 2 % of all votes.
+- Access to the kept holder, which sends the transactions of steps 4 and 8 and has to be able to react until `finalize()`
+  (see [below](#if-somebody-else-gets-the-operator-key)). It needs at least 2 % of all votes.
 
 Placeholders in this document:
 
@@ -65,13 +74,16 @@ npx ts-node scripts/capTable/run.ts --file <FILE> # simulate or send the batches
 | 7    | `<OPERATOR>`    | `<HELPER>` | `finalize`       | none                                                                         |
 | 8    | `<KEPT_HOLDER>` | `<EQUITY>` | `delegateVoteTo` | `delegate = <PREVIOUS_DELEGATE>`, the zero address if there was none         |
 
-Steps 3 and 6 only read. Optional during step 3:
+Steps 3 and 6 only read. Optional:
 
-| Caller                  | Target     | Function   | Arguments                                                    |
-| ----------------------- | ---------- | ---------- | ------------------------------------------------------------ |
-| a holder with votes     | `<EQUITY>` | `kamikaze` | `targets = [<ADDRESS>, ...]`, `votesToDestroy = <VOTES>`     |
+| Step | Caller              | Target     | Function   | Arguments                                                                                                     |
+| ---- | ------------------- | ---------- | ---------- | ------------------------------------------------------------------------------------------------------------- |
+| 3    | a holder with votes | `<EQUITY>` | `kamikaze` | `targets = [<ADDRESS>, ...]`, `votesToDestroy = <VOTES>`, at most the current votes of the targets together   |
+| 5    | anybody             | `<DEURO>`  | `transfer` | `to = <EQUITY>`, `value = <AMOUNT>`, only if the equity is below 1,000 dEURO                                  |
 
 ## 1. Deploy the helper
+
+This command needs `ALCHEMY_API_KEY`; `RPC_URL` has no effect on it.
 
 ```shell
 KEPT_HOLDER=<KEPT_HOLDER> OPERATOR=<OPERATOR> \
@@ -84,18 +96,23 @@ intended values: they cannot be changed later. `status.ts` prints the last two.
 
 ## 2. Apply as minter
 
+Check the [contracts that depend on the burned shares](#contracts-that-depend-on-the-burned-shares) before the fee is
+paid.
+
 - `<PERIOD>` is in seconds and at least `MIN_APPLICATION_PERIOD`, which is 1,209,600 (14 days) on mainnet. Read it with
   `cast call <DEURO> "MIN_APPLICATION_PERIOD()(uint256)" --rpc-url $RPC_URL` or on the block explorer.
 - `<FEE>` is in dEURO with 18 decimals and at least `MIN_FEE`, which is 1,000 dEURO (`1000000000000000000000`). The fee
   goes to the reserve and is not refunded, also not after a denial.
-- `<MESSAGE>` is public. Say what the helper does and link its source code.
+- `<MESSAGE>` is public. Say what the helper does, including that it burns the nDEPS balance of every address except the
+  kept holder, and where its source code is. The deployment script prints such a message.
 
 **An approval is needed first (step 2a).** `suggestMinter` collects the fee with
 `_spendAllowance(msg.sender, address(this), fee)`, so the spender is the dEURO contract itself. The automatic allowance
 of the token covers the Equity contract and minters, not this case. Without the approval `suggestMinter` reverts with
 `ERC20InsufficientAllowance`.
 
-`scripts/deployment/deploy/suggestMinterForBridge.ts` sends both transactions with the minimum period and fee:
+`scripts/deployment/deploy/suggestMinterForBridge.ts` sends both transactions with the minimum period and fee. Like step
+1 it needs `ALCHEMY_API_KEY`:
 
 ```shell
 BRIDGE_ADDRESS=<HELPER> DESCRIPTION="<MESSAGE>" \
@@ -112,14 +129,19 @@ The helper is a minter when the period is over and nobody has denied it. A regis
 - **Anticipate a denial.** `votes.ts --all` prints the votes of every holder, who delegates to whom, the largest share
   that all addresses except the kept holder could pool, and how many of the largest of them are needed for 2 %. The
   share of an address changes all the time, because votes are balance multiplied by holding time. A delegation is
-  visible on-chain only once it is made, so the pooled share is the upper limit and not a forecast.
+  visible on-chain only once it is made, so the pooled share is the upper limit and not a forecast. With `--helper` or
+  `HELPER_ADDRESS` the helper is listed separately: after step 4 it reaches 2 %, but it has no function to deny a minter.
 - **Existing delegate of the kept holder.** Until step 4 the current delegate of the kept holder can use its votes, also
   for a denial. The delegation of step 4 can be made at any time after the deployment.
-- **`kamikaze`.** `Equity.kamikaze(targets, votesToDestroy)` destroys votes of the targets and costs the caller the same
-  number of its own votes. It can lower the share of the targets below 2 %, but it also costs the caller: calculate
-  both before, and keep the kept holder above 2 %. Balances do not change, and every balance earns new votes from the
-  next second on, so that one call does not last for a whole application period; check the shares again regularly.
-  Delegated votes cannot be used for it; every holder has to call it itself.
+- **`kamikaze`.** `Equity.kamikaze(targets, votesToDestroy)` destroys votes of the targets at the cost of the caller's own
+  votes. The caller always loses the full `votesToDestroy`, or all its votes if it has fewer, also when the targets have
+  fewer votes in total; only if the targets have no votes at all, the call reverts. `votesToDestroy` must therefore not
+  exceed the current votes of the targets together (`Equity.votes`): the excess destroys nothing at the targets, and too
+  high a value can remove all votes of the caller.
+  The call can lower the share of the targets below 2 %. Calculate the shares of both sides before, and keep the kept
+  holder above 2 %. Balances do not change, and every balance earns new votes from the next second on, so that one call
+  does not last for a whole application period; check the shares again regularly. Delegated votes cannot be used for it;
+  every holder has to call it itself.
 - **After a denial.** The same helper can be suggested again with a new period and a new fee (repeat step 2). A new
   deployment is not needed.
 
@@ -150,6 +172,42 @@ cast call <EQUITY> "checkQualified(address,address[])" <HELPER> "[<KEPT_HOLDER>]
 Start when `status.ts` prints `Minter: yes` and `Qualified: yes`. Before the period is over, `restructure` reverts with
 `NotMinter` of the dEURO contract. Only while the equity is already below 1,000 dEURO does the contract need no minter
 right, because it then withdraws nothing; `run.ts` requires the right in any case.
+
+### Equity below 1,000 dEURO
+
+`status.ts` prints the equity. If it is below 1,000 dEURO before a batch, the batch works but leaves it there. This state
+is open to others, before and after the batch:
+
+- `Equity` issues a flat 10,000,000 nDEPS to the next investor whose dEURO bring the equity to at least 1,000 dEURO,
+  whatever the amount and the number of existing shares. After a complete restructuring this can be a large part of all
+  shares.
+- Anybody with 2 % of the votes can call `Equity.restructureCapTable` directly. The checks of the helper do not apply to
+  such a call, so it can also burn the balance of the kept holder.
+
+Bring the equity to at least 1,000 dEURO first, with a plain `transfer` of dEURO to `<EQUITY>`. It mints no shares; only
+`invest` and `investFor` do. The transfer is a donation to the reserve and cannot be reclaimed. The smallest amount is
+1,000 dEURO plus the minter reserve minus the reserve balance; `status.ts` prints both. The printed equity alone is not
+enough for the calculation, because it is 0 whenever the reserve balance is below the minter reserve.
+
+### Contracts that depend on the burned shares
+
+Check this before the application and again before the first batch. After the batches the DEPS wrapper has no nDEPS, so
+that DEPS, also DEPS bridged to other networks, can no longer be unwrapped or sold back.
+
+- **Positions with DEPS or nDEPS as collateral.** Their debt is no longer covered. When such a position is liquidated or
+  sold after its expiration, the reserve pays the shortfall (`coverLoss`), and the equity falls. Until it is closed,
+  expired or challenged, dEURO can also still be minted against DEPS without backing, by its owner or through a clone.
+  Find the positions with the event `PositionOpened(owner, position, original, collateral)` of every minting hub,
+  `mintingHubGateway` and `mintingHub` in `exports/address.config.ts`. Start only when each of them has no debt
+  (`getDebt()`) and is closed (`isClosed()`) or expired (`expiration()`).
+- **Liquidity pools with nDEPS or DEPS.** The nDEPS balance of a pool is burned, and DEPS in a pool lose their backing,
+  while holders of DEPS can still sell them to the pool for the other token. The liquidity providers bear this loss
+  unless they withdraw before. Look for pools among the holders of nDEPS (`holders.ts`) and of `DEPSwrapper` (block
+  explorer).
+- **Other contracts among the holders**, such as bridges, vaults and lending markets: find out for each what it does when
+  its nDEPS or DEPS are gone or without value.
+
+### Procedure
 
 1. Build the list: `npx ts-node scripts/capTable/holders.ts`. It derives the holders from all `Transfer` events, compares
    every balance with `balanceOf` and stops when the balances do not add up to the total supply. The largest balances
@@ -218,6 +276,9 @@ Check at a finalized block, and right before `finalize()` again.
 The operator calls `finalize()`. From then on `restructure` always reverts. This cannot be undone; the helper stays
 registered as a minter, but has no function left that uses the right. Afterwards `finalized()` returns `true`.
 
+Call `finalize()` before any new distribution of shares, whether by transfer from the kept holder or by investment. Until
+then a further batch can burn the shares of every new holder.
+
 ## 8. Afterwards
 
 - The kept holder restores its delegation with `delegateVoteTo(<PREVIOUS_DELEGATE>)`, or with the zero address if it had
@@ -225,6 +286,30 @@ registered as a minter, but has no function left that uses the right. Afterwards
 - Contracts that held nDEPS for others have no nDEPS any more, while their own tokens still exist. This applies to the
   DEPS wrapper: nDEPS that anybody wraps later can be withdrawn by every holder of existing DEPS. Consider this before
   nDEPS are wrapped again.
+
+## If somebody else gets the operator key
+
+The operator is fixed at deployment and cannot be replaced. Between the approval and `finalize()`, whoever has the key
+
+- can burn the shares of everybody except the kept holder, later investors included, and can leave out addresses, for
+  example their own, whose part of all shares grows thereby;
+- can call `finalize()` early, which is possible even before the approval. Burned shares do not come back, and a
+  continuation needs a new deployment, fee and application period;
+- cannot take or mint dEURO with the helper, and cannot burn the shares of the kept holder with it.
+
+Response:
+
+1. The kept holder delegates away from the helper with `delegateVoteTo`, best to the zero address: a delegate whose own
+   chain leads to the helper would still count. This stops the batches at once, because `Equity.checkQualified` counts
+   only the votes of the helper itself and of addresses that delegate to it. It does **not** stop them if other addresses
+   with 2 % of the votes together delegate to the helper, or if the helper itself holds nDEPS with that many votes.
+   Whoever has the key can arrange both with enough shares of their own. Check it with `votes.ts --all` and `HELPER_ADDRESS`.
+2. If the operator still has the key too, it calls `finalize()`. This stops the helper for good, whoever delegates to it.
+
+If the equity is below 1,000 dEURO, the helper needs no minter right, so batches are possible as soon as it has the votes,
+also before the approval or after a denial. Delegating away stops these as well. It does not stop direct calls of
+`Equity.restructureCapTable`, which anybody with 2 % of the votes can make in this state; for this, bring the equity to
+at least 1,000 dEURO as described in step 5.
 
 ## Behaviour under concurrent activity
 
@@ -234,10 +319,10 @@ registered as a minter, but has no function left that uses the right. Afterwards
 | Shares move in the same block, just before a batch       | The old entry burns 0, the rest of the batch works.                                                                         | Build a new list, run another batch.           |
 | Shares are sent to the kept holder                       | They count as its balance and stay there.                                                                                   | None.                                          |
 | dEURO is sent to the reserve                             | Harmless: the helper computes the amount from the state at execution. The equity grows.                                     | None.                                          |
-| dEURO is sent to the helper                              | Harmless: the checks compare with the balance before the batch. The amount stays there: the helper has no function to move it. | None.                                          |
-| Somebody invests in the same block                       | Harmless: the equity is below 1,000 dEURO only within the transaction of the batch. New shares appear in the next list.      | Build a new list, run another batch.           |
+| dEURO is sent to the helper                              | Harmless: the checks compare with the balance before the batch. The helper has no function to move the amount. As soon as it is a minter, dEURO gives all other approved minters and their positions an automatic allowance on its balance, so one whose code provides for it could move the amount. | Send none; it cannot be reclaimed through the helper. |
+| Somebody invests in the same block                       | Harmless if the equity was at least 1,000 dEURO before: it is lower only within the transaction of the batch. If it was already below, the investor can get the flat 10,000,000 nDEPS. New shares appear in the next list. | Bring the equity to at least 1,000 dEURO first (step 5). Build a new list, run another batch. |
 | Somebody redeems in the same block                       | Harmless: the amount is computed at execution, and the redeemed shares are gone.                                            | None.                                          |
 | The application is denied                                | The helper does not become a minter; the fee is lost.                                                                       | Suggest it again; anticipate with `votes.ts`.  |
 | The kept holder falls below 2 % of the votes (`kamikaze`) | The batch reverts without any effect.                                                                                       | Repeat when `status.ts` prints `Qualified: yes`. |
 | An entry is stale or listed twice                        | It burns 0 and does not make the batch fail.                                                                                | None.                                          |
-| Somebody invests after completion                        | The new shares are regular shares; `isComplete()` returns `false` again.                                                    | None: `finalize()` does not depend on it.      |
+| Somebody invests after completion                        | `isComplete()` returns `false` again. Until `finalize()` a further batch can burn the new shares without a refund.          | `finalize()` soon; it does not depend on `isComplete()`. |
