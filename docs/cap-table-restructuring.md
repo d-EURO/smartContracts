@@ -36,7 +36,11 @@ kept holder reverts, and the helper has no other function that uses its minter r
   endpoints that limit `eth_getLogs` to 10,000 blocks per call.
 - For steps 1 and 2: `ALCHEMY_API_KEY`. `--network mainnet` uses only this key (`hardhat.config.ts`) and ignores
   `RPC_URL`.
-- The operator account, with ETH for gas. Its key is read from `DEPLOYER_PRIVATE_KEY` or `DEPLOYER_ACCOUNT_SEED`.
+- The operator account, with ETH for gas.
+- The key of the signing account in `DEPLOYER_PRIVATE_KEY`, or its seed in `DEPLOYER_ACCOUNT_SEED`, which is used only
+  without the former. The commands of steps 1 and 2 and `run.ts --send` all read the same variables. If the deployer or
+  the applicant is not the operator, set the key of that account for its step, and the key of the operator for
+  `run.ts --send`, which refuses any other.
 - An applicant account with at least 1,000 dEURO for the application fee. It can be the operator.
 - Access to the kept holder, which sends the transactions of steps 4 and 8 and has to be able to react until `finalize()`
   (see [below](#if-somebody-else-gets-the-operator-key)). It needs at least 2 % of all votes.
@@ -79,7 +83,12 @@ Steps 3 and 6 only read. Optional:
 | Step | Caller              | Target     | Function   | Arguments                                                                                                     |
 | ---- | ------------------- | ---------- | ---------- | ------------------------------------------------------------------------------------------------------------- |
 | 3    | a holder with votes | `<EQUITY>` | `kamikaze` | `targets = [<ADDRESS>, ...]`, `votesToDestroy = <VOTES>`, at most the current votes of the targets together   |
+| 3    | a holder with 2 % of the votes | `<DEURO>` | `denyMinter` | `_minter = <HELPER>`, `_helpers = [<ADDRESS>, ...]`, `_message = <TEXT>`, only if somebody else registered the helper with an unacceptable period; then step 2 again |
+| 5    | a holder with 2 % of the votes | the position | `deny` | `helpers = [<ADDRESS>, ...]`, `message = <TEXT>`, only for a new position with DEPS or nDEPS as collateral, in its initial period |
 | 5    | anybody             | `<DEURO>`  | `transfer` | `to = <EQUITY>`, `value = <AMOUNT>`, only if the equity is below 1,000 dEURO                                  |
+
+In `denyMinter` and `deny`, `_helpers` and `helpers` are the addresses that delegate to the caller and whose votes are
+needed for the 2 %, in ascending order. The list stays empty (`[]`) if the caller has 2 % of the votes itself.
 
 ## 1. Deploy the helper
 
@@ -98,6 +107,11 @@ intended values: they cannot be changed later. `status.ts` prints the last two.
 
 Check the [contracts that depend on the burned shares](#contracts-that-depend-on-the-burned-shares) before the fee is
 paid.
+
+Also run `status.ts` right before: `minters(helper)` has to be 0. `suggestMinter` is open to everybody, so once the
+helper is deployed, somebody else can register it first, with any period from the minimum up to one that never ends in
+practice. An own application then reverts with `AlreadyRegistered` and costs no fee. How to go on is described in
+[step 3](#3-during-the-application-period).
 
 - `<PERIOD>` is in seconds and at least `MIN_APPLICATION_PERIOD`, which is 1,209,600 (14 days) on mainnet. Read it with
   `cast call <DEURO> "MIN_APPLICATION_PERIOD()(uint256)" --rpc-url $RPC_URL` or on the block explorer.
@@ -123,9 +137,24 @@ The helper is a minter when the period is over and nobody has denied it. A regis
 
 ## 3. During the application period
 
-- **Denial.** Anybody with 2 % of all votes, delegated votes included, can call `denyMinter` until the period ends. Watch
-  the event `MinterDenied(address indexed minter, string message)` of `<DEURO>` with `minter = <HELPER>`, or run
-  `status.ts`: `minters(helper)` is 0 after a denial.
+- **Registered by somebody else.** The event `MinterApplied(minter, applicationPeriod, applicationFee, message)` of
+  `<DEURO>` with `minter = <HELPER>` shows every application, and `status.ts` the time from which the helper is a minter.
+  - If that time is acceptable, nothing has to be done: the application is as valid as an own one, and no second fee is
+    needed. Only the message in the event is that of the other account.
+  - Otherwise a holder with 2 % of the votes, for example the kept holder, calls
+    `denyMinter(<HELPER>, <HELPERS>, <TEXT>)` on `<DEURO>` before the period ends; then repeat step 2. The delegation of
+    step 4 does not prevent the kept holder from doing so.
+  - Alternatively deploy a new helper and suggest that one. This needs no denial, but the new helper can be registered by
+    somebody else in the same way. Call `finalize()` on the old one, so that it can never be used.
+  - The denial and the new application are separate transactions. As soon as the denial is included, anybody can again be
+    first, for at least the minimum fee each time. Private submission hides a transaction only until it is included, so it
+    helps only if both are included in the same block, one right after the other; `<DEURO>` does not ensure this. A
+    contract account that can bundle calls leaves no gap: `<DEURO>` checks only the caller, so an account that has the
+    votes, itself or by delegation, and the fee can send `approve`, `denyMinter` and `suggestMinter` in one transaction.
+- **Denial.** Anybody with 2 % of all votes, delegated votes included, can call `denyMinter` until the period ends, that
+  is up to and including the second from which the helper is a minter. Watch the event
+  `MinterDenied(address indexed minter, string message)` of `<DEURO>` with `minter = <HELPER>`, or run `status.ts`:
+  `minters(helper)` is 0 after a denial.
 - **Anticipate a denial.** `votes.ts --all` prints the votes of every holder, who delegates to whom, the largest share
   that all addresses except the kept holder could pool, and how many of the largest of them are needed for 2 %. The
   share of an address changes all the time, because votes are balance multiplied by holding time. A delegation is
@@ -199,7 +228,20 @@ that DEPS, also DEPS bridged to other networks, can no longer be unwrapped or so
   expired or challenged, dEURO can also still be minted against DEPS without backing, by its owner or through a clone.
   Find the positions with the event `PositionOpened(owner, position, original, collateral)` of every minting hub,
   `mintingHubGateway` and `mintingHub` in `exports/address.config.ts`. Start only when each of them has no debt
-  (`getDebt()`) and is closed (`isClosed()`) or expired (`expiration()`).
+  (`getDebt()`) and is closed (`isClosed()`) or expired (`expiration()`), with the exception below.
+
+  Anybody can open a new position at any time, so check again shortly before the first batch. A holder with 2 % of the
+  votes can deny a new position of `mintingHub` with `deny(helpers, message)` on the position itself, before its `start()`.
+  This initial period is at least 3 days, nothing can be minted in it, and the message must not be empty. A denied
+  position is closed and cannot be cloned. A clone has the `start()` of its original and cannot be denied itself. The
+  source of the older `mintingHubGateway` is not part of this repository: check its positions on the block explorer.
+
+  After the initial period a position can no longer be denied, and its expiration can be far away. If one is open anyway,
+  a risk for the reserve remains until it expires. In `mintingHub` the original and all its clones together can owe at
+  most the `limit()` of the original at any time, plus interest. This is no limit for the total loss: when the reserve has
+  covered a debt after a challenge, the same amount can be minted again through another clone. Anybody who has the
+  collateral can challenge a position, which blocks minting in it and cloning it while the challenge is open, but not
+  minting in other clones. Start the batches only if this risk is acceptable; otherwise wait for the expiration.
 - **Liquidity pools with nDEPS or DEPS.** The nDEPS balance of a pool is burned, and DEPS in a pool lose their backing,
   while holders of DEPS can still sell them to the pool for the other token. The liquidity providers bear this loss
   unless they withdraw before. Look for pools among the holders of nDEPS (`holders.ts`) and of `DEPSwrapper` (block
@@ -321,7 +363,8 @@ at least 1,000 dEURO as described in step 5.
 | dEURO is sent to the reserve                             | Harmless: the helper computes the amount from the state at execution. The equity grows.                                     | None.                                          |
 | dEURO is sent to the helper                              | Harmless: the checks compare with the balance before the batch. The helper has no function to move the amount. As soon as it is a minter, dEURO gives all other approved minters and their positions an automatic allowance on its balance, so one whose code provides for it could move the amount. | Send none; it cannot be reclaimed through the helper. |
 | Somebody invests in the same block                       | Harmless if the equity was at least 1,000 dEURO before: it is lower only within the transaction of the batch. If it was already below, the investor can get the flat 10,000,000 nDEPS. New shares appear in the next list. | Bring the equity to at least 1,000 dEURO first (step 5). Build a new list, run another batch. |
-| Somebody redeems in the same block                       | Harmless: the amount is computed at execution, and the redeemed shares are gone.                                            | None.                                          |
+| Somebody redeems in the same block                       | Harmless for the batch: the amount is computed at execution, and the redeemed shares are gone. A very large redemption can bring the equity below 1,000 dEURO, and the batch then leaves it there. | Check the equity with `status.ts`; if it is too low, see [Equity below 1,000 dEURO](#equity-below-1000-deuro). |
+| Somebody else suggests the helper as a minter first      | An own application reverts with `AlreadyRegistered`. The registration is valid, but its period can be very long.             | None if the period is acceptable. Otherwise `denyMinter` and suggest it again, or deploy a new helper (step 3). |
 | The application is denied                                | The helper does not become a minter; the fee is lost.                                                                       | Suggest it again; anticipate with `votes.ts`.  |
 | The kept holder falls below 2 % of the votes (`kamikaze`) | The batch reverts without any effect.                                                                                       | Repeat when `status.ts` prints `Qualified: yes`. |
 | An entry is stale or listed twice                        | It burns 0 and does not make the batch fail.                                                                                | None.                                          |

@@ -9,6 +9,7 @@ import path from 'path';
 import { HELPER_ABI, TRANSACTION_GAS_CAP } from '../../scripts/capTable/common';
 import { BatchFile, HolderListOptions, buildHolderList, toBatches } from '../../scripts/capTable/holders';
 import { runBatches } from '../../scripts/capTable/run';
+import { describeMinter, readStatus } from '../../scripts/capTable/status';
 import { VoteEntry, computeVotes, countToQuorum, reachesQuorum, summarizeVotes } from '../../scripts/capTable/votes';
 import { floatToDec18 } from '../../scripts/utils/math';
 import { evm_increaseTime } from '../utils';
@@ -240,6 +241,66 @@ describe('Cap Table Scripts Tests', () => {
       expect(list.totalSupply).to.equal(await equity.totalSupply());
       expect(toBatches(list.holders, 2)).to.deep.equal([expected.slice(0, 2), expected.slice(2, 4), expected.slice(4)]);
       expect(toBatches(list.holders, 5)).to.deep.equal([expected]);
+    });
+  });
+
+  describe('status', () => {
+    /** The helper is deployed but not suggested; the owner and alice can each pay the application fee. */
+    async function statusFixture() {
+      const base = await deploy();
+      const { owner, minter, kept, alice, dEURO } = base;
+      const token = await dEURO.getAddress();
+      const factory = await ethers.getContractFactory('CapTableRestructuring');
+      const helper = await (await factory.deploy(token, kept.address, owner.address)).getAddress();
+      const fee = await dEURO.MIN_FEE();
+      for (const account of [owner, alice]) {
+        await dEURO.connect(minter).mint(account.address, fee);
+        await dEURO.connect(account).approve(token, fee);
+      }
+      const status = async () => readStatus(ethers.provider, helper, await blockNumber());
+      const suggest = (account: HardhatEthersSigner, period: bigint) =>
+        dEURO.connect(account).suggestMinter(helper, period, fee, '');
+      return { ...base, helper, status, suggest };
+    }
+
+    it('should describe a helper that is not registered, waiting and approved', async () => {
+      const { owner, status, suggest } = await loadFixture(statusFixture);
+      expect(describeMinter(await status())).to.equal('no, not suggested or denied');
+
+      await suggest(owner, BigInt(APPLICATION_PERIOD));
+      const waiting = await status();
+      const date = new Date((waiting.timestamp + APPLICATION_PERIOD) * 1000).toISOString();
+      expect(waiting.minterSince).to.equal(BigInt(waiting.timestamp + APPLICATION_PERIOD));
+      expect(describeMinter(waiting)).to.equal(`no, from ${date} (in 240.0 h)`);
+
+      await evm_increaseTime(APPLICATION_PERIOD);
+      expect(describeMinter(await status())).to.equal(`yes, since ${date}`);
+    });
+
+    it('should describe a registration by somebody else that is too distant for a date', async () => {
+      const { owner, kept, alice, dEURO, helper, status, suggest } = await loadFixture(statusFixture);
+      const period = 2n ** 255n;
+      await suggest(alice, period);
+      const distant = await status();
+      expect(distant.isMinter).to.equal(false);
+      expect(distant.minterSince).to.equal(BigInt(distant.timestamp) + period);
+      expect(describeMinter(distant)).to.include(`no, from timestamp ${distant.minterSince}, too distant for a date`);
+
+      // An own application is only possible after a denial.
+      await expect(suggest(owner, BigInt(APPLICATION_PERIOD))).to.be.revertedWithCustomError(
+        dEURO,
+        'AlreadyRegistered',
+      );
+      await dEURO.connect(kept).denyMinter(helper, [], 'Period too long');
+      expect(describeMinter(await status())).to.equal('no, not suggested or denied');
+      await suggest(owner, BigInt(APPLICATION_PERIOD));
+      expect(describeMinter(await status())).to.include('(in 240.0 h)');
+    });
+
+    it('should convert the last possible date and not the second after it', () => {
+      const at = (minterSince: bigint) => describeMinter({ isMinter: false, minterSince, timestamp: 0 });
+      expect(at(8_640_000_000_000n)).to.include('no, from +275760-09-13T00:00:00.000Z');
+      expect(at(8_640_000_000_001n)).to.include('no, from timestamp 8640000000001, too distant for a date');
     });
   });
 

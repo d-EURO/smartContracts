@@ -21,7 +21,7 @@ export interface HelperStatus {
   keptHolder: string;
   operator: string;
   /** Time from which the helper is a minter; 0 if there is no application or it was denied. */
-  minterSince: number;
+  minterSince: bigint;
   isMinter: boolean;
   finalized: boolean;
   remainingShares: bigint;
@@ -59,7 +59,7 @@ export async function readStatus(provider: Provider, helper: string, block: numb
     equity,
     keptHolder,
     operator: await ofHelper<string>('OPERATOR'),
-    minterSince: Number(await ofDEURO<bigint>('minters', [helper])),
+    minterSince: await ofDEURO<bigint>('minters', [helper]),
     isMinter: await ofDEURO<boolean>('isMinter', [helper]),
     finalized: await ofHelper<boolean>('finalized'),
     remainingShares: await ofHelper<bigint>('remainingShares'),
@@ -76,10 +76,21 @@ export async function readStatus(provider: Provider, helper: string, block: numb
   };
 }
 
-function describeMinter({ isMinter, minterSince, timestamp }: HelperStatus): string {
-  if (minterSince === 0) return 'no, not suggested or denied';
-  const date = new Date(minterSince * 1000).toISOString();
-  return isMinter ? `yes, since ${date}` : `no, from ${date} (in ${((minterSince - timestamp) / 3600).toFixed(1)} h)`;
+/** The last second a JavaScript date can represent. Anybody can register a minter with a period beyond it. */
+const LAST_DATE = 8_640_000_000_000n;
+
+export function describeMinter({
+  isMinter,
+  minterSince,
+  timestamp,
+}: Pick<HelperStatus, 'isMinter' | 'minterSince' | 'timestamp'>): string {
+  if (minterSince === 0n) return 'no, not suggested or denied';
+  if (minterSince > LAST_DATE) {
+    return `no, from timestamp ${minterSince}, too distant for a date: registered with a period that never ends in practice`;
+  }
+  const since = Number(minterSince);
+  const date = new Date(since * 1000).toISOString();
+  return isMinter ? `yes, since ${date}` : `no, from ${date} (in ${((since - timestamp) / 3600).toFixed(1)} h)`;
 }
 
 /**
