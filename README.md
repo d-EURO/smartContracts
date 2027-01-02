@@ -178,6 +178,9 @@ BRIDGE_KEY=EUROP npx hardhat run scripts/deployment/deploy/deployBridge.ts --net
 
 # Test on forked mainnet
 USE_FORK=true BRIDGE_KEY=EUROP npx hardhat run scripts/deployment/deploy/deployBridge.ts --network hardhat
+
+# Dry run on the local hardhat network with test tokens (no RPC key needed)
+BRIDGE_KEY=EUROP npx hardhat run scripts/deployment/dryRunBridge.ts --network hardhat
 ```
 
 Bridge keys and configurations are defined in `scripts/deployment/config/stablecoinBridgeConfig.ts`
